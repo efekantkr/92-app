@@ -3,11 +3,12 @@
    92 App · Arbeits-Tool für 92 Aufbereitung
    Daten liegen in IndexedDB auf dem Gerät (dauerhaft, mit Sicherung als Datei).
    ========================================================================= */
-const VERSION = '1.0';
+const VERSION = '1.3';
 
 /* ---------------- Konstanten ---------------- */
 const KLASSEN = [['klein','Kleinwagen'],['limo','Limousine / Kombi'],['suv','SUV']];
-const STATUS = [['anfrage','Anfrage'],['angebot','Angebot raus'],['bestaetigt','Gebucht'],['erledigt','Erledigt'],['bezahlt','Bezahlt'],['abgesagt','Abgesagt']];
+// Seit v1.3 nur noch 4 Status. Alte Werte werden in normalize() umgestellt (Erledigt → Bezahlt, Angebot raus → Anfrage).
+const STATUS = [['anfrage','Anfrage'],['bestaetigt','Gebucht'],['bezahlt','Bezahlt'],['abgesagt','Abgesagt']];
 const STELLPLATZ = ['Hof / Einfahrt','Straße','Garage','Tiefgarage','Parkplatz','Sonstiges'];
 const KANAELE = [['whatsapp','WhatsApp','💬'],['instagram','Instagram','📸'],['tiktok','TikTok','🎵'],['facebook','Facebook','👍'],['website','Website','🌐'],['telefon','Telefon','📞'],['empfehlung','Empfehlung','🤝'],['sonstiges','Sonstiges','•']];
 const PLATTFORMEN = [['tiktok','TikTok'],['instagram','Instagram'],['facebook','Facebook'],['youtube','YouTube']];
@@ -83,6 +84,7 @@ function normalize(d){
   if (!d.wetter) d.wetter = {fetched: 0, days: {}};
   if (!Array.isArray(d.chat)) d.chat = [];
   for (const k of ['kunden','auftraege','files','videos','social']) if (!Array.isArray(d[k])) d[k] = [];
+  for (const a of d.auftraege) { if (a.status === 'erledigt') a.status = 'bezahlt'; else if (a.status === 'angebot') a.status = 'anfrage'; }
   return d;
 }
 function seed(){
@@ -168,6 +170,8 @@ function preisLines(a){
 }
 const autoPreis = a => preisLines(a).reduce((s, l) => s + l[1], 0);
 const preis = a => num(a.preis) ?? autoPreis(a);
+const trinkgeld = a => Math.max(0, num(a.trinkgeld) || 0);
+const einnahme = a => preis(a) + trinkgeld(a);   // Preis + Trinkgeld (zählt zum Umsatz)
 function dauerAuto(a){
   const s = S(); let h = paketOf(a).dauer || 2.5;
   const st = s.aufwand.find(x => x.preis === num(a.aufwand)); if (st) h += st.std;
@@ -176,19 +180,26 @@ function dauerAuto(a){
   return h;
 }
 const dauer = a => num(a.dauer) ?? dauerAuto(a);
-const fahrzeit = a => (num(a.km) || 0) / (S().kmh || 60);
+const fahrzeit = a => num(a.fahrtMin) != null ? num(a.fahrtMin) / 60 : (num(a.km) || 0) / (S().kmh || 60);
 
 /* -------- 92-Score: Bewertung eines Auftrags von 0 bis 10 -------- */
 const PREMIUM = /porsche|range\s?rover|land\s?rover|mercedes|amg|bmw|audi|tesla|cupra|maserati|bentley|ferrari|lamborghini|mclaren|jaguar|volvo xc9|g-klasse|rs\s?\d|m\d\b/i;
 function scoreAuto(a){
   const s = S(), why = [];
-  const p = preis(a), km = num(a.km) || 0;
+  const p = einnahme(a), tg = trinkgeld(a), km = num(a.km) || 0;
   const kosten = km * s.kmKosten + s.material;
   const stunden = dauer(a) + fahrzeit(a);
+  const brutto = stunden > 0 ? p / stunden : 0;
   const lohn = stunden > 0 ? (p - kosten) / stunden : 0;
   const z = s.zielStundenlohn || 25;
-  let sc = lohn <= 0 ? 0 : lohn <= z ? 7 * lohn / z : 7 + 3 * Math.min(1, (lohn - z) / (0.6 * z));
-  why.push([`${eur(lohn, 0)}/Std. effektiv (${stunden.toLocaleString('de-DE',{maximumFractionDigits:1})} Std. inkl. Fahrt, ${eur(kosten,0)} Kosten)`, lohn >= z ? '+' : '–']);
+  // Kalibrierung (v1.3): Ziel-Stundenlohn netto (nach Sprit + Material, inkl. Fahrzeit) = 8 „Guter Auftrag“.
+  // Für ein mobiles Kleingewerbe nebenbei sind 25 € netto (≈ 30–35 € brutto) schon richtig gut.
+  const r = lohn / z, P = [[0,0],[.4,2],[.6,4],[.8,6],[1,8],[1.2,9],[1.4,10]];
+  let sc = r <= 0 ? 0 : r >= 1.4 ? 10 : 0;
+  for (let i = 1; i < P.length; i++) if (r > 0 && r < P[i][0]) { const [x0,y0] = P[i-1], [x1,y1] = P[i]; sc = y0 + (y1 - y0) * (r - x0) / (x1 - x0); break; }
+  const h = stunden.toLocaleString('de-DE',{maximumFractionDigits:1});
+  why.push([`${eur(brutto, 0)}/Std. brutto · ${eur(lohn, 0)}/Std. nach Kosten (${h} Std. inkl. Fahrt, ${eur(kosten,0)} Sprit + Material)`, lohn >= z ? '+' : '–']);
+  if (tg) why.push([`${eur(tg)} Trinkgeld drin`, '+']);
   if ((a.extras || []).length) { sc += .5; why.push(['Zusatzleistung gebucht', '+']); }
   if (num(a.aufwand)) { sc += .25; why.push(['Aufwandspauschale vereinbart', '+']); }
   if (a.kundeId && (kCount().get(a.kundeId) || 0) - (auftragById(a.id) && a.status !== 'abgesagt' ? 1 : 0) > 0) { sc += .5; why.push(['Stammkunde', '+']); }
@@ -197,7 +208,7 @@ function scoreAuto(a){
   if (km > s.anfahrtAbKm && !anfahrt(a)) { sc -= 1; why.push(['Lange Strecke ohne Anfahrtspauschale', '–']); }
   if (km > 2 * s.anfahrtAbKm) { sc -= .5; why.push(['Sehr weite Anfahrt', '–']); }
   if (num(a.rabatt)) { sc -= .25; why.push(['Rabatt gegeben', '–']); }
-  return {score: clamp(round05(sc), 0, 10), why, lohn};
+  return {score: clamp(round05(sc), 0, 10), why, lohn, brutto};
 }
 let scCache = new Map(), scVer = -1;
 const score = a => {
@@ -292,13 +303,13 @@ function wetterTxt(s, long){
 function prognose(mk){
   const [y, m] = mk.split('-').map(Number), tageImMonat = new Date(y, m, 0).getDate();
   const heute = todayIso(); if (mk !== monthKey(heute)) return null;
-  const sicher = db.auftraege.filter(a => monthKey(a.datum) === mk && UMSATZ_STATUS.has(a.status)).reduce((s, a) => s + preis(a), 0);
+  const sicher = db.auftraege.filter(a => monthKey(a.datum) === mk && UMSATZ_STATUS.has(a.status)).reduce((s, a) => s + einnahme(a), 0);
   const gebucht = db.auftraege.filter(a => monthKey(a.datum) === mk && a.datum >= heute && (a.status === 'bestaetigt' || a.status === 'angebot')).reduce((s, a) => s + preis(a), 0);
   const restTage = tageImMonat - new Date().getDate();
   // Tempo der letzten 8 Wochen (erledigte Aufträge)
   const von = todayIso(-56);
   const hist = db.auftraege.filter(a => a.datum >= von && a.datum < heute && UMSATZ_STATUS.has(a.status));
-  const proTag = hist.reduce((s, a) => s + preis(a), 0) / 56;
+  const proTag = hist.reduce((s, a) => s + einnahme(a), 0) / 56;
   const tempo = hist.length >= 3 ? sicher + Math.max(gebucht, proTag * restTage) : null;
   return {sicher, gebucht, basis: sicher + gebucht, tempo, restTage};
 }
@@ -533,7 +544,7 @@ function terminItem(a, opts = {}){
   return `<div class="card tap" role="button" tabindex="0" data-act="openAuftrag" data-id="${a.id}">
     <div class="ti"><div class="time"><b>${esc(a.zeit || '--:--')}</b><span>${opts.date ? esc(fmtDate(a.datum)) : (dauer(a).toLocaleString('de-DE') + ' Std.')}</span></div>
     <div class="body"><div class="card-h"><b class="ellipsis">${esc(kName(k))}</b>${scoreHtml(score(a))}</div>
-    <div class="meta ellipsis">${esc(paketOf(a).name)} · ${esc(a.fahrzeug || 'Fahrzeug?')} · <span class="cyan">${eur(preis(a))}</span></div>
+    <div class="meta ellipsis">${esc(paketOf(a).name)} · ${esc(a.fahrzeug || 'Fahrzeug?')} · <span class="cyan">${eur(preis(a))}</span>${trinkgeld(a) ? ` <span class="green">+${eur(trinkgeld(a))}</span>` : ''}</div>
     <div class="meta ellipsis">${esc(adresse(k) || 'Adresse fehlt')}${w ? ' · ' + w : ''}</div>
     <div class="tags"><span class="badge b-${a.status}">${statusLabel(a.status)}</span>${k?.kanal ? `<span class="kanal">${kanal(k.kanal)[2]} ${kanal(k.kanal)[1]}</span>` : ''}${a.erinnert ? '<span class="kanal">✓ erinnert</span>' : ''}${konflikt ? '<span class="badge b-abgesagt">⚠ Arbeit</span>' : ''}${opts.route && adresse(k) ? `<a class="btn sm route" href="${mapsLink(k)}" target="_blank" rel="noopener">📍 Route</a>` : ''}</div></div></div></div>`;
 }
@@ -545,7 +556,7 @@ VIEWS.start = () => {
   const rem = remindList(), remOffen = rem.filter(x => !x.a.erinnert).length;
   const mk = monthKey(todayIso());
   const mon = db.auftraege.filter(a => monthKey(a.datum) === mk && UMSATZ_STATUS.has(a.status));
-  const ums = mon.reduce((s, a) => s + preis(a), 0);
+  const ums = mon.reduce((s, a) => s + einnahme(a), 0);
   const unbezahlt = db.auftraege.filter(a => a.status === 'erledigt');
   const anfragen = db.auftraege.filter(a => a.status === 'anfrage' && (!a.datum || a.datum > todayIso(1))).sort(byDateAsc);
   const next = db.auftraege.filter(a => a.datum > todayIso(1) && a.status === 'bestaetigt').sort(byDateAsc).slice(0, 5);
@@ -572,7 +583,7 @@ VIEWS.start = () => {
   if (bew.length) html += `<div class="label">Bewertung anfragen</div>` + bew.map(a => { const k = kundeById(a.kundeId); return `<div class="card row-card"><div style="min-width:0"><b class="ellipsis" style="display:block">${esc(kName(k))}</b><div class="meta">${esc(fmtDate(a.datum))} · ${esc(paketOf(a).name)}</div></div><button class="btn sm wa" data-act="bewertung" data-id="${a.id}">⭐ Anfragen</button></div>`; }).join('');
   const lk = naechsteLuecken(14, 3);
   if (S().schicht.aktiv && lk.length) html += `<div class="label">Nächste freie Zeiten</div><div class="card" style="padding:4px 14px">${lk.map(x => `<div class="row"><span>${esc(relDay(x.s) ? relDay(x.s)[0].toUpperCase() + relDay(x.s).slice(1) : fmtDate(x.s))} · <b>${fromMin(x.l[0])}–${fromMin(x.l[1])}</b> <span class="muted small">${wetterTxt(x.s)}</span></span><button class="btn sm" data-act="slotTermin" data-v="${x.s}" data-t="${fromMin(x.l[0])}">+</button></div>`).join('')}</div>`;
-  if (ueberfaellig.length) html += `<div class="label">Abschließen</div><div class="card muted small" style="margin-bottom:8px">Diese Termine sind vorbei. Auf Erledigt oder Bezahlt setzen, damit der Umsatz stimmt.</div>` + ueberfaellig.sort(byDateDesc).map(a => terminItem(a, {date:true})).join('');
+  if (ueberfaellig.length) html += `<div class="label">Abschließen</div><div class="card muted small" style="margin-bottom:8px">Diese Termine sind vorbei. Auf Bezahlt (oder Abgesagt) setzen, damit der Umsatz stimmt.</div>` + ueberfaellig.sort(byDateDesc).map(a => terminItem(a, {date:true})).join('');
   if (anfragen.length) html += `<div class="label">Offene Anfragen</div>` + anfragen.map(a => terminItem(a, {date:true})).join('');
   const angebote = db.auftraege.filter(a => a.status === 'angebot' && (!a.datum || a.datum > todayIso(1))).sort(byDateAsc);
   if (angebote.length) html += `<div class="label">Angebot raus · wartet auf Antwort</div>` + angebote.map(a => terminItem(a, {date:true})).join('');
@@ -651,7 +662,7 @@ function kundenStats(){
   for (const k of db.kunden) st.set(k.id, {k, n:0, umsatz:0, last:'', months:new Set(), scoreSum:0});
   for (const a of db.auftraege) {
     const x = st.get(a.kundeId); if (!x || a.status === 'abgesagt') continue;
-    x.n++; if (UMSATZ_STATUS.has(a.status)) x.umsatz += preis(a);
+    x.n++; if (UMSATZ_STATUS.has(a.status)) x.umsatz += einnahme(a);
     if ((a.datum || '') > x.last) x.last = a.datum || '';
     if (a.datum) x.months.add(monthKey(a.datum));
     x.scoreSum += score(a);
@@ -697,7 +708,7 @@ function openKunde(id, tabName){
   if (tabName) kTab = tabName;
   const auf = auftraegeVon(id);
   const files = db.files.filter(f => f.kundeId === id).map(f => Object.assign({}, f, {auftragDatum: auftragById(f.auftragId)?.datum ? fmtDate(auftragById(f.auftragId).datum) + ' ' + auftragById(f.auftragId).datum.slice(2,4) : ''}));
-  const umsatz = auf.filter(a => UMSATZ_STATUS.has(a.status)).reduce((s, a) => s + preis(a), 0);
+  const umsatz = auf.filter(a => UMSATZ_STATUS.has(a.status)).reduce((s, a) => s + einnahme(a), 0);
   const kn = kanal(k.kanal), cl = chatLink(k, '');
   let body = '';
   if (kTab === 'info') body = `
@@ -781,6 +792,8 @@ function openAuftrag(a, opts = {}){
   <label class="f"><span>Anfahrtskosten (€)</span><input name="anfahrt" type="number" inputmode="decimal" value="${esc(draft.anfahrt)}" id="anfIn"></label></div>
   <div class="grid2"><label class="f"><span>Rabatt (€)</span><input name="rabatt" type="number" inputmode="decimal" value="${esc(draft.rabatt)}" placeholder="0"></label>
   <label class="f"><span>Mein Preis gesamt (€)</span><input name="preis" type="number" inputmode="decimal" step="0.01" value="${esc(draft.preis)}" id="preisIn"></label></div>
+  <div class="grid2"><label class="f"><span>Trinkgeld (€)</span><input name="trinkgeld" type="number" inputmode="decimal" step="0.5" min="0" value="${esc(draft.trinkgeld ?? '')}" placeholder="0"></label>
+  <label class="f"><span>Fahrzeit hin + zurück (Min.)</span><input name="fahrtMin" type="number" inputmode="numeric" min="0" value="${esc(draft.fahrtMin ?? '')}" id="fahrtIn"></label></div>
   <div class="total" id="totBox"></div>
   <div class="label">92-Score · lohnt sich der Auftrag?</div>
   <div class="card" id="scoreBox"></div>
@@ -824,7 +837,7 @@ function pkListHtml(){
 function readDraftForm(){
   const f = $('#af'); if (!f) return;
   const fd = new FormData(f);
-  for (const key of ['fahrzeug','stellplatz','datum','zeit','dauer','status','km','anfahrt','rabatt','preis','scoreManuell','videoId','notiz']) draft[key] = fd.get(key) ?? '';
+  for (const key of ['fahrzeug','stellplatz','datum','zeit','dauer','status','km','anfahrt','rabatt','preis','trinkgeld','fahrtMin','scoreManuell','videoId','notiz']) draft[key] = fd.get(key) ?? '';
   draft.extras = $$('[data-ex]', f).filter(x => x.checked).map(x => x.dataset.ex);
 }
 function onDraftInput(e){
@@ -836,11 +849,13 @@ function updateDraftUi(){
   const lines = preisLines(draft), auto = autoPreis(draft), p = preis(draft);
   tb.innerHTML = lines.map(l => `<div class="ln"><span>${esc(l[0])}</span><span>${eur(l[1])}</span></div>`).join('') +
     (num(draft.preis) != null && num(draft.preis) !== auto ? `<div class="ln amber"><span>Eigener Preis statt ${eur(auto)}</span><span></span></div>` : '') +
-    `<div class="sum"><span>Gesamt</span><b>${eur(p)}</b></div>`;
+    `<div class="sum"><span>Gesamt</span><b>${eur(p)}</b></div>` +
+    (trinkgeld(draft) ? `<div class="ln green"><span>+ Trinkgeld</span><span>${eur(trinkgeld(draft))}</span></div>` : '');
   const sb = $('#saveBtn'); if (sb) sb.textContent = `Speichern · ${eur(p)}`;
   $('#preisIn').placeholder = 'auto: ' + eur(auto).replace(' €', '');
   $('#anfIn').placeholder = 'auto: ' + anfahrtAuto(draft);
   $('#dauerIn').placeholder = 'ca. ' + dauerAuto(draft).toLocaleString('de-DE');
+  $('#fahrtIn').placeholder = num(draft.km) ? 'ca. ' + Math.round((num(draft.km) || 0) / (S().kmh || 60) * 60) : 'z. B. 40';
   const dh = $('#dayHint');
   if (dh) { if (draft.datum) { const sc = S().schicht.aktiv ? schichtFuer(draft.datum) : null, lk = freieLuecken(draft.datum), w = wetterTxt(draft.datum, true);
       const zeitM = draft.zeit ? toMin(draft.zeit) : null, endM = zeitM != null ? zeitM + dauer(draft) * 60 : null;
@@ -894,12 +909,12 @@ function saveDraft(){
 let uJahr = String(new Date().getFullYear()), uMonat = monthKey(todayIso());
 function monatsDaten(mk){
   const list = db.auftraege.filter(a => monthKey(a.datum) === mk && UMSATZ_STATUS.has(a.status));
-  const umsatz = list.reduce((s, a) => s + preis(a), 0);
+  const umsatz = list.reduce((s, a) => s + einnahme(a), 0), tg = list.reduce((s, a) => s + trinkgeld(a), 0);
   const km = list.reduce((s, a) => s + (num(a.km) || 0), 0);
   const kosten = km * S().kmKosten + list.length * S().material;
   const std = list.reduce((s, a) => s + dauer(a) + fahrzeit(a), 0);
   const sc = list.length ? list.reduce((s, a) => s + score(a), 0) / list.length : null;
-  return {mk, list, umsatz, km, kosten, gewinn: umsatz - kosten, std, lohn: std ? (umsatz - kosten) / std : 0, score: sc, n: list.length, extras: list.filter(a => (a.extras || []).length).length};
+  return {mk, list, umsatz, km, kosten, gewinn: umsatz - kosten, std, lohn: std ? (umsatz - kosten) / std : 0, score: sc, tg, n: list.length, extras: list.filter(a => (a.extras || []).length).length};
 }
 function monatsBewertung(m, prev){
   const s = S(), out = [], z = s.monatsziel || 600, wochen = 4.33;
@@ -910,7 +925,7 @@ function monatsBewertung(m, prev){
   if (prev && prev.umsatz) note += clamp((m.umsatz - prev.umsatz) / prev.umsatz * 2, -1, 1);
   if (m.score != null) note += (m.score - 7) * 0.3;
   note = clamp(round05(note), 0, 10);
-  out.push(['💶', `${eur(m.umsatz)} Umsatz aus ${m.n} Auftr${m.n === 1 ? 'ag' : 'ägen'}, Ø ${eur(m.umsatz / m.n, 0)} pro Auto. Nach Fahrt- und Materialkosten bleiben ca. ${eur(m.gewinn, 0)}.`]);
+  out.push(['💶', `${eur(m.umsatz)} Umsatz aus ${m.n} Auftr${m.n === 1 ? 'ag' : 'ägen'}${m.tg ? ` (davon ${eur(m.tg)} Trinkgeld)` : ''}, Ø ${eur(m.umsatz / m.n, 0)} pro Auto. Nach Fahrt- und Materialkosten bleiben ca. ${eur(m.gewinn, 0)}.`]);
   out.push([zielQ >= 1 ? '🎯' : '📈', zielQ >= 1 ? `Monatsziel von ${eur(z)} erreicht (${Math.round(zielQ * 100)} %).` : `Noch ${eur(z - m.umsatz, 0)} bis zum Monatsziel von ${eur(z)}. Das sind etwa ${Math.ceil((z - m.umsatz) / Math.max(1, m.umsatz / m.n))} Aufträge.`]);
   out.push([m.lohn >= s.zielStundenlohn ? '⏱️' : '⚠️', `Effektiv ca. ${eur(m.lohn, 0)} pro Stunde (inkl. Fahrzeit, ${m.std.toLocaleString('de-DE', {maximumFractionDigits:1})} Std. gesamt). Dein Ziel: ${eur(s.zielStundenlohn, 0)}/Std.`]);
   if (prev && prev.n) { const d = m.umsatz - prev.umsatz; out.push([d >= 0 ? '⬆️' : '⬇️', `${d >= 0 ? '+' : ''}${eur(d, 0)} gegenüber ${MONATE[+prev.mk.slice(5) - 1]}.`]); }
@@ -937,7 +952,7 @@ VIEWS.umsatz = () => {
   if (!years.includes(uJahr)) uJahr = years[0];
   if (!uMonat.startsWith(uJahr)) uMonat = uJahr + (uJahr === todayIso().slice(0, 4) ? todayIso().slice(4, 7) : '-12');
   const months = Array.from({length: 12}, (_, i) => monatsDaten(`${uJahr}-${pad(i + 1)}`));
-  const jahr = months.reduce((s, m) => ({u: s.u + m.umsatz, n: s.n + m.n, g: s.g + m.gewinn, std: s.std + m.std}), {u: 0, n: 0, g: 0, std: 0});
+  const jahr = months.reduce((s, m) => ({u: s.u + m.umsatz, n: s.n + m.n, g: s.g + m.gewinn, std: s.std + m.std, tg: s.tg + m.tg}), {u: 0, n: 0, g: 0, std: 0, tg: 0});
   const m = months[+uMonat.slice(5) - 1];
   const prevKey = (() => { const d = new Date(+uMonat.slice(0, 4), +uMonat.slice(5) - 2, 1); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}`; })();
   const bw = monatsBewertung(m, monatsDaten(prevKey));
@@ -945,7 +960,7 @@ VIEWS.umsatz = () => {
   const kan = {};
   for (const a of db.auftraege.filter(a => (a.datum || '').startsWith(uJahr) && a.status !== 'abgesagt')) {
     const k = kundeById(a.kundeId), c = k?.kanal || 'sonstiges';
-    kan[c] = kan[c] || {n: 0, u: 0}; kan[c].n++; if (UMSATZ_STATUS.has(a.status)) kan[c].u += preis(a);
+    kan[c] = kan[c] || {n: 0, u: 0}; kan[c].n++; if (UMSATZ_STATUS.has(a.status)) kan[c].u += einnahme(a);
   }
   const kanArr = Object.entries(kan).sort((a, b) => b[1].n - a[1].n), kanMax = Math.max(1, ...kanArr.map(x => x[1].n));
   const jahrList = db.auftraege.filter(a => (a.datum || '').startsWith(uJahr) && UMSATZ_STATUS.has(a.status));
@@ -955,7 +970,7 @@ VIEWS.umsatz = () => {
   const pg = prognose(uMonat);
   const ku = 25000;
   return `<div class="chips scroll">${years.map(y => `<button class="chip ${uJahr === y ? 'on' : ''}" data-act="uJahr" data-v="${y}">${y}</button>`).join('')}</div>
-  <div class="grid3" style="margin-top:12px"><div class="stat"><b>${eur(jahr.u, 0)}</b><span>Umsatz ${uJahr}</span></div><div class="stat"><b>${jahr.n}</b><span>Aufträge</span></div><div class="stat"><b>${jahr.std ? eur(jahr.g / jahr.std, 0) : '–'}</b><span>Gewinn/Std.</span></div></div>
+  <div class="grid3" style="margin-top:12px"><div class="stat"><b>${eur(jahr.u, 0)}</b><span>Umsatz ${uJahr}${jahr.tg ? `<br>inkl. ${eur(jahr.tg, 0)} Trinkgeld` : ''}</span></div><div class="stat"><b>${jahr.n}</b><span>Aufträge</span></div><div class="stat"><b>${jahr.std ? eur(jahr.g / jahr.std, 0) : '–'}</b><span>Gewinn/Std.</span></div></div>
   <div class="card" style="margin-top:10px">${barChart(months.map((x, i) => ({key: x.mk, label: MON[i].slice(0, 3), v: Math.round(x.umsatz), hi: x.mk === uMonat})), {act: 'uMonat', fmt: v => v >= 1000 ? (v / 1000).toLocaleString('de-DE', {maximumFractionDigits: 1}) + 'k' : v})}
   <div class="meta">Tipp auf einen Monat für die Details.</div></div>
   <div class="label">${monthLabel(uMonat)}</div>
@@ -963,8 +978,8 @@ VIEWS.umsatz = () => {
   ${bw.items.map(i => `<div class="insight"><span class="ic">${i[0]}</span><span>${esc(i[1])}</span></div>`).join('')}
   ${m.n ? `<div class="btns"><button class="btn sm" data-act="claudeMonat">Ausführlich mit Claude analysieren</button></div>` : ''}</div>
   ${pg ? `<div class="card"><div class="card-h"><b>📈 Prognose Monatsende</b><b class="cyan">${eur(pg.tempo ?? pg.basis, 0)}</b></div>
-  <div class="meta">${eur(pg.sicher, 0)} erledigt + ${eur(pg.gebucht, 0)} gebucht = ${eur(pg.basis, 0)} sicher.${pg.tempo != null ? ` Bei deinem Tempo der letzten 8 Wochen landest du bei ca. ${eur(pg.tempo, 0)}.` : ' Ab 3 erledigten Aufträgen rechnet die App auch mit deinem Tempo.'} ${S().monatsziel ? ((pg.tempo ?? pg.basis) >= S().monatsziel ? '🎯 Ziel in Reichweite.' : `Für das Ziel fehlen ca. ${eur(S().monatsziel - (pg.tempo ?? pg.basis), 0)}, noch ${pg.restTage} Tage.`) : ''}</div></div>` : ''}
-  ${m.n ? `<div class="grid3"><div class="stat"><b>${eur(m.umsatz, 0)}</b><span>Umsatz</span></div><div class="stat"><b>${eur(m.lohn, 0)}</b><span>Gewinn/Std.</span></div><div class="stat"><b>${m.score != null ? scoreFmt(round05(m.score)) : '–'}</b><span>Ø Score</span></div></div>
+  <div class="meta">${eur(pg.sicher, 0)} bezahlt + ${eur(pg.gebucht, 0)} gebucht = ${eur(pg.basis, 0)} sicher.${pg.tempo != null ? ` Bei deinem Tempo der letzten 8 Wochen landest du bei ca. ${eur(pg.tempo, 0)}.` : ' Ab 3 bezahlten Aufträgen rechnet die App auch mit deinem Tempo.'} ${S().monatsziel ? ((pg.tempo ?? pg.basis) >= S().monatsziel ? '🎯 Ziel in Reichweite.' : `Für das Ziel fehlen ca. ${eur(S().monatsziel - (pg.tempo ?? pg.basis), 0)}, noch ${pg.restTage} Tage.`) : ''}</div></div>` : ''}
+  ${m.n ? `<div class="grid3"><div class="stat"><b>${eur(m.umsatz, 0)}</b><span>Umsatz${m.tg ? `<br>inkl. ${eur(m.tg, 0)} Trinkgeld` : ''}</span></div><div class="stat"><b>${eur(m.lohn, 0)}</b><span>Gewinn/Std.</span></div><div class="stat"><b>${m.score != null ? scoreFmt(round05(m.score)) : '–'}</b><span>Ø Score</span></div></div>
   <div class="label">Kunden im ${MONATE[+uMonat.slice(5) - 1]}</div>${m.list.sort(byDateAsc).map(a => terminItem(a, {date: true})).join('')}` : ''}
   <div class="label">Beliebteste Pakete & Extras (${uJahr})</div>
   <div class="card">${pkArr.length ? pkArr.map(([n, c]) => `<div class="bar-row"><span>${esc(n)}</span><div class="bar"><i style="width:${c / jahrList.length * 100}%"></i></div><b>${Math.round(c / jahrList.length * 100)} %</b></div>`).join('') + (exArr.length ? `<div class="muted small" style="margin:10px 0 2px">Extras (Anteil der Aufträge)</div>` + exArr.map(([n, c]) => `<div class="bar-row"><span>${esc(n)}</span><div class="bar"><i style="width:${c / jahrList.length * 100}%"></i></div><b>${Math.round(c / jahrList.length * 100)} %</b></div>`).join('') : '<div class="muted small" style="margin-top:8px">Noch keine Extras gebucht.</div>') : '<div class="muted">Noch keine erledigten Aufträge.</div>'}</div>
@@ -981,7 +996,7 @@ VIEWS.umsatz = () => {
 let sTab = 'uebersicht', sMetric = 'follower';
 function videoStats(v){
   const auf = db.auftraege.filter(a => a.videoId === v.id && a.status !== 'abgesagt');
-  const umsatz = auf.filter(a => UMSATZ_STATUS.has(a.status)).reduce((s, a) => s + preis(a), 0);
+  const umsatz = auf.filter(a => UMSATZ_STATUS.has(a.status)).reduce((s, a) => s + einnahme(a), 0);
   const views = num(v.aufrufe) || 0;
   const inter = (num(v.likes) || 0) + 3 * (num(v.kommentare) || 0) + 5 * (num(v.shares) || 0) + 3 * (num(v.saves) || 0);
   const er = views && (num(v.likes) != null) ? ((num(v.likes) || 0) + (num(v.kommentare) || 0) + (num(v.shares) || 0) + (num(v.saves) || 0)) / views * 100 : null;
@@ -1084,7 +1099,7 @@ function claudePrompt(kind){
   const ctx = `Kontext: Ich (${s.name || 'Inhaber'}) betreibe "92 Aufbereitung", mobile Innenraumaufbereitung in Solingen und Umgebung, als Kleingewerbe nebenberuflich neben dem dualen Studium (seit September 2026). Pakete: ${s.pakete.map(p => `${p.name} ${p.preise.klein}/${p.preise.limo}/${p.preise.suv} €`).join(', ')}. Extras: ${s.extras.map(e => e.name + ' +' + e.preis + ' €').join(', ')}. Anfahrt ${s.anfahrtPreis} € ab über ${s.anfahrtAbKm} km Gesamtstrecke. Ziel-Stundenlohn ${s.zielStundenlohn} €, Monatsziel ${s.monatsziel} €.`;
   if (kind === 'monat') {
     const m = monatsDaten(uMonat);
-    const rows = m.list.map(a => `${a.datum}; ${paketOf(a).name}; ${(KLASSEN.find(k => k[0] === a.klasse) || [])[1]}; ${a.fahrzeug || ''}; Extras: ${(a.extras || []).join('+') || '-'}; ${num(a.km) || 0} km; ${dauer(a)} Std.; ${preis(a)} €; Score ${score(a)}; Kanal ${kundeById(a.kundeId)?.kanal || '-'}`).join('\n');
+    const rows = m.list.map(a => `${a.datum}; ${paketOf(a).name}; ${(KLASSEN.find(k => k[0] === a.klasse) || [])[1]}; ${a.fahrzeug || ''}; Extras: ${(a.extras || []).join('+') || '-'}; ${num(a.km) || 0} km; ${dauer(a)} Std.; ${preis(a)} €${trinkgeld(a) ? ' + ' + trinkgeld(a) + ' € Trinkgeld' : ''}; Score ${score(a)}; Kanal ${kundeById(a.kundeId)?.kanal || '-'}`).join('\n');
     const months = Array.from({length: 12}, (_, i) => monatsDaten(`${uMonat.slice(0, 4)}-${pad(i + 1)}`)).filter(x => x.n).map(x => `${x.mk}: ${Math.round(x.umsatz)} € aus ${x.n} Aufträgen`).join('\n');
     return `${ctx}\n\nBitte bewerte meinen Monat ${monthLabel(uMonat)} ehrlich auf einer Skala von 0 bis 10 (halbe Punkte erlaubt) und gib mir 3 konkrete Verbesserungen für Umsatz, Preise und Zeit neben dem Studium.\n\nAufträge im Monat:\n${rows}\n\nVerlauf ${uMonat.slice(0, 4)}:\n${months}`;
   }
@@ -1150,8 +1165,8 @@ function kiKontext(){
     `Ziele: Monatsziel ${s.monatsziel} € Umsatz, Ziel-Stundenlohn ${s.zielStundenlohn} €`);
   lines.push('', '=== Umsatz der letzten Monate (erledigte Aufträge) ===');
   for (let i = 5; i >= 0; i--) { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - i); const m = monatsDaten(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`);
-    lines.push(`${monthLabel(m.mk)}: ${Math.round(m.umsatz)} € aus ${m.n} Aufträgen${m.n ? `, Gewinn/Std. ca. ${Math.round(m.lohn)} €, Ø Score ${scoreFmt(round05(m.score))}` : ''}`); }
-  const pg = prognose(monthKey(heute)); if (pg) lines.push(`Prognose ${monthLabel(monthKey(heute))}: ${Math.round(pg.tempo ?? pg.basis)} € (davon ${Math.round(pg.sicher)} € erledigt, ${Math.round(pg.gebucht)} € gebucht)`);
+    lines.push(`${monthLabel(m.mk)}: ${Math.round(m.umsatz)} €${m.tg ? ` (inkl. ${Math.round(m.tg)} € Trinkgeld)` : ''} aus ${m.n} Aufträgen${m.n ? `, Gewinn/Std. ca. ${Math.round(m.lohn)} €, Ø Score ${scoreFmt(round05(m.score))}` : ''}`); }
+  const pg = prognose(monthKey(heute)); if (pg) lines.push(`Prognose ${monthLabel(monthKey(heute))}: ${Math.round(pg.tempo ?? pg.basis)} € (davon ${Math.round(pg.sicher)} € bezahlt, ${Math.round(pg.gebucht)} € gebucht)`);
   lines.push(`Kunden gesamt: ${db.kunden.length}, Aufträge gesamt: ${db.auftraege.filter(a => a.status !== 'abgesagt').length}`);
   const kan = {}; for (const a of db.auftraege) { const c = kanal(kundeById(a.kundeId)?.kanal)[1]; kan[c] = (kan[c] || 0) + 1; }
   lines.push(`Herkunft der Anfragen: ${Object.entries(kan).map(([k, v]) => k + ' ' + v).join(', ') || '–'}`);
@@ -1317,7 +1332,7 @@ async function restore(file){
   } catch(e) { toast('Datei ist keine gültige Sicherung'); }
 }
 function csv(){
-  const cols = [['Datum', a => a.datum], ['Uhrzeit', a => a.zeit], ['Vorname', a => kundeById(a.kundeId)?.vorname], ['Nachname', a => kundeById(a.kundeId)?.nachname], ['Telefon', a => kundeById(a.kundeId)?.tel], ['E-Mail', a => kundeById(a.kundeId)?.email], ['Adresse', a => adresse(kundeById(a.kundeId))], ['Kanal', a => kanal(kundeById(a.kundeId)?.kanal)[1]], ['Fahrzeug', a => a.fahrzeug], ['Klasse', a => (KLASSEN.find(k => k[0] === a.klasse) || [])[1]], ['Paket', a => paketOf(a).name], ['Extras', a => (a.extras || []).map(id => S().extras.find(e => e.id === id)?.name).join(', ')], ['Aufwand €', a => num(a.aufwand) || 0], ['Strecke km', a => a.km], ['Anfahrt €', a => anfahrt(a)], ['Dauer Std.', a => dauer(a)], ['Preis €', a => preis(a)], ['Status', a => statusLabel(a.status)], ['Score', a => score(a)], ['Notiz', a => a.notiz]];
+  const cols = [['Datum', a => a.datum], ['Uhrzeit', a => a.zeit], ['Vorname', a => kundeById(a.kundeId)?.vorname], ['Nachname', a => kundeById(a.kundeId)?.nachname], ['Telefon', a => kundeById(a.kundeId)?.tel], ['E-Mail', a => kundeById(a.kundeId)?.email], ['Adresse', a => adresse(kundeById(a.kundeId))], ['Kanal', a => kanal(kundeById(a.kundeId)?.kanal)[1]], ['Fahrzeug', a => a.fahrzeug], ['Klasse', a => (KLASSEN.find(k => k[0] === a.klasse) || [])[1]], ['Paket', a => paketOf(a).name], ['Extras', a => (a.extras || []).map(id => S().extras.find(e => e.id === id)?.name).join(', ')], ['Aufwand €', a => num(a.aufwand) || 0], ['Strecke km', a => a.km], ['Anfahrt €', a => anfahrt(a)], ['Dauer Std.', a => dauer(a)], ['Preis €', a => preis(a)], ['Trinkgeld €', a => trinkgeld(a)], ['Status', a => statusLabel(a.status)], ['Score', a => score(a)], ['Notiz', a => a.notiz]];
   const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"';
   const n = v => typeof v === 'number' ? String(v).replace('.', ',') : v;
   const rows = [...db.auftraege].sort(byDateAsc).map(a => cols.map(c => q(n(c[1](a)))).join(';'));
@@ -1409,7 +1424,6 @@ const ACTIONS = {
     if ((el.dataset.k === 'best' || el.dataset.k === 'erin') && !draft.datum) return toast('Erst Datum eintragen');
     sendText(k, t);
     const setSt = st => { draft.status = st; $('#af').elements.status.value = st; setTimeout(() => toast('Status: ' + statusLabel(st) + ' · Speichern nicht vergessen'), 1200); };
-    if (el.dataset.k === 'angebot' && draft.status === 'anfrage') setSt('angebot');
     if (el.dataset.k === 'best' && (draft.status === 'anfrage' || draft.status === 'angebot')) setSt('bestaetigt');
     if (el.dataset.k === 'danke') draft.bewertung = new Date().toISOString();
     if (el.dataset.k === 'erin') draft.erinnert = new Date().toISOString(); },
