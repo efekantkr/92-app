@@ -3,7 +3,7 @@
    92 App · Arbeits-Tool für 92 Aufbereitung
    Daten liegen in IndexedDB auf dem Gerät (dauerhaft, mit Sicherung als Datei).
    ========================================================================= */
-const VERSION = '1.3';
+const VERSION = '1.3.1';
 
 /* ---------------- Konstanten ---------------- */
 const KLASSEN = [['klein','Kleinwagen'],['limo','Limousine / Kombi'],['suv','SUV']];
@@ -32,7 +32,7 @@ const DEFAULT_SETTINGS = {
   ],
   aufwand: [{name:'klein', preis:20, std:.5},{name:'mittel', preis:50, std:1},{name:'groß', preis:100, std:2}],
   anfahrtAbKm: 110, anfahrtPreis: 40,
-  kmKosten: 0.30, material: 6, zielStundenlohn: 25, monatsziel: 650, kmh: 60,
+  kmKosten: 0.30, material: 6, zielStundenlohn: 25, monatsziel: 500, kmh: 60,
   notif: false, lastBackup: null, googleReview: '',
   // Feste Arbeitszeiten (seit 23.11.2026): Mo–Fr gleiche Zeit, Samstag (leer = frei), Sonntag immer frei.
   schicht: {aktiv: true, v: 2, wd: '08:00-16:30', sa: '', frei: {}},
@@ -84,6 +84,8 @@ function normalize(d){
   if (!d.wetter) d.wetter = {fetched: 0, days: {}};
   if (!Array.isArray(d.chat)) d.chat = [];
   for (const k of ['kunden','auftraege','files','videos','social']) if (!Array.isArray(d[k])) d[k] = [];
+  // v1.3.1: Winter-Ziel 500 € statt 650 € (einmalig; danach gilt, was Efekan selbst einstellt)
+  if (!d.settings.ziel500) { if (Number(d.settings.monatsziel) === 650) d.settings.monatsziel = 500; d.settings.ziel500 = true; }
   for (const a of d.auftraege) { if (a.status === 'erledigt') a.status = 'bezahlt'; else if (a.status === 'angebot') a.status = 'anfrage'; }
   return d;
 }
