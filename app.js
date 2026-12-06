@@ -3,7 +3,7 @@
    92 App · Arbeits-Tool für 92 Aufbereitung
    Daten liegen in IndexedDB auf dem Gerät (dauerhaft, mit Sicherung als Datei).
    ========================================================================= */
-const VERSION = '1.3.1';
+const VERSION = '1.3.2';
 
 /* ---------------- Konstanten ---------------- */
 const KLASSEN = [['klein','Kleinwagen'],['limo','Limousine / Kombi'],['suv','SUV']];
@@ -182,6 +182,9 @@ function dauerAuto(a){
   return h;
 }
 const dauer = a => num(a.dauer) ?? dauerAuto(a);
+// Stunden (dezimal, so wird intern gerechnet und gespeichert) <-> Stunden + Minuten für Eingabe und Anzeige
+const hm = d => { let h = Math.floor(d + 1e-9), m = Math.round((d - h) * 60); if (m === 60) { h++; m = 0; } return [h, m]; };
+const hmTxt = d => { const [h, m] = hm(d || 0); return h && m ? `${h} Std. ${m} Min.` : h ? `${h} Std.` : `${m} Min.`; };
 const fahrzeit = a => num(a.fahrtMin) != null ? num(a.fahrtMin) / 60 : (num(a.km) || 0) / (S().kmh || 60);
 
 /* -------- 92-Score: Bewertung eines Auftrags von 0 bis 10 -------- */
@@ -199,8 +202,7 @@ function scoreAuto(a){
   const r = lohn / z, P = [[0,0],[.4,2],[.6,4],[.8,6],[1,8],[1.2,9],[1.4,10]];
   let sc = r <= 0 ? 0 : r >= 1.4 ? 10 : 0;
   for (let i = 1; i < P.length; i++) if (r > 0 && r < P[i][0]) { const [x0,y0] = P[i-1], [x1,y1] = P[i]; sc = y0 + (y1 - y0) * (r - x0) / (x1 - x0); break; }
-  const h = stunden.toLocaleString('de-DE',{maximumFractionDigits:1});
-  why.push([`${eur(brutto, 0)}/Std. brutto · ${eur(lohn, 0)}/Std. nach Kosten (${h} Std. inkl. Fahrt, ${eur(kosten,0)} Sprit + Material)`, lohn >= z ? '+' : '–']);
+  why.push([`${eur(brutto, 0)}/Std. brutto · ${eur(lohn, 0)}/Std. nach Kosten (${hmTxt(stunden)} inkl. Fahrt, ${eur(kosten,0)} Sprit + Material)`, lohn >= z ? '+' : '–']);
   if (tg) why.push([`${eur(tg)} Trinkgeld drin`, '+']);
   if ((a.extras || []).length) { sc += .5; why.push(['Zusatzleistung gebucht', '+']); }
   if (num(a.aufwand)) { sc += .25; why.push(['Aufwandspauschale vereinbart', '+']); }
@@ -544,7 +546,7 @@ function terminItem(a, opts = {}){
   let konflikt = false;
   if (a.datum && a.zeit && OFFEN_STATUS.has(a.status) && S().schicht.aktiv) { const sc = schichtFuer(a.datum); if (sc && sc.von != null) { const v = toMin(a.zeit), e = v + dauer(a) * 60; konflikt = v < sc.bis && e > sc.von; } }
   return `<div class="card tap" role="button" tabindex="0" data-act="openAuftrag" data-id="${a.id}">
-    <div class="ti"><div class="time"><b>${esc(a.zeit || '--:--')}</b><span>${opts.date ? esc(fmtDate(a.datum)) : (dauer(a).toLocaleString('de-DE') + ' Std.')}</span></div>
+    <div class="ti"><div class="time"><b>${esc(a.zeit || '--:--')}</b><span>${opts.date ? esc(fmtDate(a.datum)) : hmTxt(dauer(a)).replace(' Min.', '')}</span></div>
     <div class="body"><div class="card-h"><b class="ellipsis">${esc(kName(k))}</b>${scoreHtml(score(a))}</div>
     <div class="meta ellipsis">${esc(paketOf(a).name)} · ${esc(a.fahrzeug || 'Fahrzeug?')} · <span class="cyan">${eur(preis(a))}</span>${trinkgeld(a) ? ` <span class="green">+${eur(trinkgeld(a))}</span>` : ''}</div>
     <div class="meta ellipsis">${esc(adresse(k) || 'Adresse fehlt')}${w ? ' · ' + w : ''}</div>
@@ -787,8 +789,9 @@ function openAuftrag(a, opts = {}){
   <div class="grid2"><label class="f"><span>Datum</span><input name="datum" type="date" value="${esc(draft.datum)}"></label>
   <label class="f"><span>Uhrzeit</span><input name="zeit" type="time" value="${esc(draft.zeit)}"></label></div>
   <div id="dayHint" class="day-hint"></div>
-  <div class="grid2"><label class="f"><span>Dauer Aufbereitung (Std.)</span><input name="dauer" type="number" inputmode="decimal" step="0.25" min="0" value="${esc(draft.dauer)}" placeholder="ca. ${dauerAuto(draft).toLocaleString('de-DE')}" id="dauerIn"></label>
-  <label class="f"><span>Status</span><select name="status">${STATUS.map(x => `<option value="${x[0]}" ${draft.status === x[0] ? 'selected' : ''}>${x[1]}</option>`).join('')}</select></label></div>
+  <div class="grid2"><label class="f"><span>Dauer: Stunden</span><input name="dauerH" type="number" inputmode="numeric" step="1" min="0" value="${num(draft.dauer) != null ? hm(num(draft.dauer))[0] : ''}" id="dauerH"></label>
+  <label class="f"><span>+ Minuten</span><input name="dauerM" type="number" inputmode="numeric" step="5" min="0" value="${num(draft.dauer) != null ? hm(num(draft.dauer))[1] : ''}" id="dauerM"></label></div>
+  <label class="f"><span>Status</span><select name="status">${STATUS.map(x => `<option value="${x[0]}" ${draft.status === x[0] ? 'selected' : ''}>${x[1]}</option>`).join('')}</select></label>
   <div class="label">Strecke & Preis</div>
   <div class="grid2"><label class="f"><span>Strecke gesamt hin + zurück (km)</span><input name="km" type="number" inputmode="decimal" value="${esc(draft.km)}" placeholder="z. B. 40"></label>
   <label class="f"><span>Anfahrtskosten (€)</span><input name="anfahrt" type="number" inputmode="decimal" value="${esc(draft.anfahrt)}" id="anfIn"></label></div>
@@ -839,7 +842,9 @@ function pkListHtml(){
 function readDraftForm(){
   const f = $('#af'); if (!f) return;
   const fd = new FormData(f);
-  for (const key of ['fahrzeug','stellplatz','datum','zeit','dauer','status','km','anfahrt','rabatt','preis','trinkgeld','fahrtMin','scoreManuell','videoId','notiz']) draft[key] = fd.get(key) ?? '';
+  for (const key of ['fahrzeug','stellplatz','datum','zeit','status','km','anfahrt','rabatt','preis','trinkgeld','fahrtMin','scoreManuell','videoId','notiz']) draft[key] = fd.get(key) ?? '';
+  const dH = num(fd.get('dauerH')), dM = num(fd.get('dauerM'));   // 2 Std. 40 Min. -> 2,666… Std. (intern wie bisher)
+  draft.dauer = dH == null && dM == null ? '' : String(Math.max(0, (dH || 0) + (dM || 0) / 60));
   draft.extras = $$('[data-ex]', f).filter(x => x.checked).map(x => x.dataset.ex);
 }
 function onDraftInput(e){
@@ -856,7 +861,7 @@ function updateDraftUi(){
   const sb = $('#saveBtn'); if (sb) sb.textContent = `Speichern · ${eur(p)}`;
   $('#preisIn').placeholder = 'auto: ' + eur(auto).replace(' €', '');
   $('#anfIn').placeholder = 'auto: ' + anfahrtAuto(draft);
-  $('#dauerIn').placeholder = 'ca. ' + dauerAuto(draft).toLocaleString('de-DE');
+  { const [h, m] = hm(dauerAuto(draft)); $('#dauerH').placeholder = 'ca. ' + h; $('#dauerM').placeholder = String(m); }
   $('#fahrtIn').placeholder = num(draft.km) ? 'ca. ' + Math.round((num(draft.km) || 0) / (S().kmh || 60) * 60) : 'z. B. 40';
   const dh = $('#dayHint');
   if (dh) { if (draft.datum) { const sc = S().schicht.aktiv ? schichtFuer(draft.datum) : null, lk = freieLuecken(draft.datum), w = wetterTxt(draft.datum, true);
@@ -929,7 +934,7 @@ function monatsBewertung(m, prev){
   note = clamp(round05(note), 0, 10);
   out.push(['💶', `${eur(m.umsatz)} Umsatz aus ${m.n} Auftr${m.n === 1 ? 'ag' : 'ägen'}${m.tg ? ` (davon ${eur(m.tg)} Trinkgeld)` : ''}, Ø ${eur(m.umsatz / m.n, 0)} pro Auto. Nach Fahrt- und Materialkosten bleiben ca. ${eur(m.gewinn, 0)}.`]);
   out.push([zielQ >= 1 ? '🎯' : '📈', zielQ >= 1 ? `Monatsziel von ${eur(z)} erreicht (${Math.round(zielQ * 100)} %).` : `Noch ${eur(z - m.umsatz, 0)} bis zum Monatsziel von ${eur(z)}. Das sind etwa ${Math.ceil((z - m.umsatz) / Math.max(1, m.umsatz / m.n))} Aufträge.`]);
-  out.push([m.lohn >= s.zielStundenlohn ? '⏱️' : '⚠️', `Effektiv ca. ${eur(m.lohn, 0)} pro Stunde (inkl. Fahrzeit, ${m.std.toLocaleString('de-DE', {maximumFractionDigits:1})} Std. gesamt). Dein Ziel: ${eur(s.zielStundenlohn, 0)}/Std.`]);
+  out.push([m.lohn >= s.zielStundenlohn ? '⏱️' : '⚠️', `Effektiv ca. ${eur(m.lohn, 0)} pro Stunde (inkl. Fahrzeit, ${hmTxt(m.std)} gesamt). Dein Ziel: ${eur(s.zielStundenlohn, 0)}/Std.`]);
   if (prev && prev.n) { const d = m.umsatz - prev.umsatz; out.push([d >= 0 ? '⬆️' : '⬇️', `${d >= 0 ? '+' : ''}${eur(d, 0)} gegenüber ${MONATE[+prev.mk.slice(5) - 1]}.`]); }
   const stdWoche = m.std / wochen;
   out.push(['🎓', stdWoche <= 12 ? `Ca. ${stdWoche.toLocaleString('de-DE', {maximumFractionDigits:1})} Std. pro Woche. Gut machbar neben dem Studium.` : stdWoche <= 20 ? `Ca. ${stdWoche.toLocaleString('de-DE', {maximumFractionDigits:1})} Std. pro Woche. Das ist schon viel neben dem Studium. Lieber Preise oder Extras hoch als mehr Termine.` : `Ca. ${stdWoche.toLocaleString('de-DE', {maximumFractionDigits:1})} Std. pro Woche. Über 20 Std. pro Woche kann der Studentenstatus (z. B. bei der Krankenversicherung) wackeln. Im Blick behalten.`]);
@@ -1101,7 +1106,7 @@ function claudePrompt(kind){
   const ctx = `Kontext: Ich (${s.name || 'Inhaber'}) betreibe "92 Aufbereitung", mobile Innenraumaufbereitung in Solingen und Umgebung, als Kleingewerbe nebenberuflich neben dem dualen Studium (seit September 2026). Pakete: ${s.pakete.map(p => `${p.name} ${p.preise.klein}/${p.preise.limo}/${p.preise.suv} €`).join(', ')}. Extras: ${s.extras.map(e => e.name + ' +' + e.preis + ' €').join(', ')}. Anfahrt ${s.anfahrtPreis} € ab über ${s.anfahrtAbKm} km Gesamtstrecke. Ziel-Stundenlohn ${s.zielStundenlohn} €, Monatsziel ${s.monatsziel} €.`;
   if (kind === 'monat') {
     const m = monatsDaten(uMonat);
-    const rows = m.list.map(a => `${a.datum}; ${paketOf(a).name}; ${(KLASSEN.find(k => k[0] === a.klasse) || [])[1]}; ${a.fahrzeug || ''}; Extras: ${(a.extras || []).join('+') || '-'}; ${num(a.km) || 0} km; ${dauer(a)} Std.; ${preis(a)} €${trinkgeld(a) ? ' + ' + trinkgeld(a) + ' € Trinkgeld' : ''}; Score ${score(a)}; Kanal ${kundeById(a.kundeId)?.kanal || '-'}`).join('\n');
+    const rows = m.list.map(a => `${a.datum}; ${paketOf(a).name}; ${(KLASSEN.find(k => k[0] === a.klasse) || [])[1]}; ${a.fahrzeug || ''}; Extras: ${(a.extras || []).join('+') || '-'}; ${num(a.km) || 0} km; ${hmTxt(dauer(a))}; ${preis(a)} €${trinkgeld(a) ? ' + ' + trinkgeld(a) + ' € Trinkgeld' : ''}; Score ${score(a)}; Kanal ${kundeById(a.kundeId)?.kanal || '-'}`).join('\n');
     const months = Array.from({length: 12}, (_, i) => monatsDaten(`${uMonat.slice(0, 4)}-${pad(i + 1)}`)).filter(x => x.n).map(x => `${x.mk}: ${Math.round(x.umsatz)} € aus ${x.n} Aufträgen`).join('\n');
     return `${ctx}\n\nBitte bewerte meinen Monat ${monthLabel(uMonat)} ehrlich auf einer Skala von 0 bis 10 (halbe Punkte erlaubt) und gib mir 3 konkrete Verbesserungen für Umsatz, Preise und Zeit neben dem Studium.\n\nAufträge im Monat:\n${rows}\n\nVerlauf ${uMonat.slice(0, 4)}:\n${months}`;
   }
