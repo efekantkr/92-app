@@ -3,7 +3,7 @@
    92 App · Arbeits-Tool für 92 Aufbereitung
    Daten liegen in IndexedDB auf dem Gerät (dauerhaft, mit Sicherung als Datei).
    ========================================================================= */
-const VERSION = '1.3.2';
+const VERSION = '1.3.3';
 
 /* ---------------- Konstanten ---------------- */
 const KLASSEN = [['klein','Kleinwagen'],['limo','Limousine / Kombi'],['suv','SUV']];
@@ -789,8 +789,7 @@ function openAuftrag(a, opts = {}){
   <div class="grid2"><label class="f"><span>Datum</span><input name="datum" type="date" value="${esc(draft.datum)}"></label>
   <label class="f"><span>Uhrzeit</span><input name="zeit" type="time" value="${esc(draft.zeit)}"></label></div>
   <div id="dayHint" class="day-hint"></div>
-  <div class="grid2"><label class="f"><span>Dauer: Stunden</span><input name="dauerH" type="number" inputmode="numeric" step="1" min="0" value="${num(draft.dauer) != null ? hm(num(draft.dauer))[0] : ''}" id="dauerH"></label>
-  <label class="f"><span>+ Minuten</span><input name="dauerM" type="number" inputmode="numeric" step="5" min="0" value="${num(draft.dauer) != null ? hm(num(draft.dauer))[1] : ''}" id="dauerM"></label></div>
+  ${dauerPickerHtml()}
   <label class="f"><span>Status</span><select name="status">${STATUS.map(x => `<option value="${x[0]}" ${draft.status === x[0] ? 'selected' : ''}>${x[1]}</option>`).join('')}</select></label>
   <div class="label">Strecke & Preis</div>
   <div class="grid2"><label class="f"><span>Strecke gesamt hin + zurück (km)</span><input name="km" type="number" inputmode="decimal" value="${esc(draft.km)}" placeholder="z. B. 40"></label>
@@ -839,6 +838,13 @@ function openAuftrag(a, opts = {}){
 function pkListHtml(){
   return S().pakete.map(p => `<button type="button" class="pk ${draft.paket === p.id ? 'on' : ''}" data-act="dPaket" data-v="${p.id}"><span class="p">${eur(num(p.preise[draft.klasse]) || 0)}</span><span class="t">${p.nr} · ${esc(p.name)}</span><small>${esc(p.info)}</small></button>`).join('');
 }
+// Dauer per Auswahlrad (iPhone): Stunden 0–12, Minuten in 5er-Schritten. Leer = automatisch geschätzt.
+function dauerPickerHtml(){
+  const d = num(draft.dauer), [h, m] = d != null ? hm(d) : [null, null];
+  const mins = Array.from({length: 12}, (_, i) => i * 5); if (m != null && !mins.includes(m)) mins.push(m), mins.sort((x, y) => x - y);
+  return `<div class="grid2"><label class="f"><span>Dauer: Stunden</span><select name="dauerH" id="dauerH"><option value="" id="dauerAutoOpt"></option>${Array.from({length: 13}, (_, i) => `<option value="${i}" ${h === i ? 'selected' : ''}>${i} Std.</option>`).join('')}</select></label>
+  <label class="f"><span>+ Minuten</span><select name="dauerM" id="dauerM"><option value="">–</option>${mins.map(i => `<option value="${i}" ${m === i ? 'selected' : ''}>${i} Min.</option>`).join('')}</select></label></div>`;
+}
 function readDraftForm(){
   const f = $('#af'); if (!f) return;
   const fd = new FormData(f);
@@ -861,7 +867,7 @@ function updateDraftUi(){
   const sb = $('#saveBtn'); if (sb) sb.textContent = `Speichern · ${eur(p)}`;
   $('#preisIn').placeholder = 'auto: ' + eur(auto).replace(' €', '');
   $('#anfIn').placeholder = 'auto: ' + anfahrtAuto(draft);
-  { const [h, m] = hm(dauerAuto(draft)); $('#dauerH').placeholder = 'ca. ' + h; $('#dauerM').placeholder = String(m); }
+  { const [h, m] = hm(dauerAuto(draft)); $('#dauerAutoOpt').textContent = `Auto ≈ ${h}:${pad(m)}`; }
   $('#fahrtIn').placeholder = num(draft.km) ? 'ca. ' + Math.round((num(draft.km) || 0) / (S().kmh || 60) * 60) : 'z. B. 40';
   const dh = $('#dayHint');
   if (dh) { if (draft.datum) { const sc = S().schicht.aktiv ? schichtFuer(draft.datum) : null, lk = freieLuecken(draft.datum), w = wetterTxt(draft.datum, true);
@@ -1510,7 +1516,15 @@ document.addEventListener('touchstart', () => {}, {passive: true});
 /* ---------------- PWA ---------------- */
 let deferredPrompt = null;
 addEventListener('beforeinstallprompt', e => { e.preventDefault(); deferredPrompt = e; });
-if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  // Updates sofort holen: beim Öffnen/Zurückkehren nach neuer Version fragen und danach einmal neu laden.
+  const hadSw = !!navigator.serviceWorker.controller; let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadSw && !reloaded && !draft) { reloaded = true; location.reload(); } });
+  navigator.serviceWorker.register('sw.js', {updateViaCache: 'none'}).then(reg => {
+    reg.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); });
+  }).catch(() => {});
+}
 document.addEventListener('visibilitychange', () => { if (!document.hidden) { checkNotifs(); if (!$('#sheet').classList.contains('open')) render(); } });
 setInterval(checkNotifs, 60e3);
 

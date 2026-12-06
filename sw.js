@@ -1,5 +1,5 @@
 // Offline-Cache für die 92 App. Bei jedem Update VERSION hochzählen.
-const VERSION = '92app-v1.3.2';
+const VERSION = '92app-v1.3.3';
 const FILES = ['./', './index.html', './app.js', './styles.css', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/icon-maskable-512.png', './icons/apple-touch-icon.png',
   './icons/logo.png', './icons/logo-mark.png', './icons/splash-1206x2622.png',
@@ -7,7 +7,7 @@ const FILES = ['./', './index.html', './app.js', './styles.css', './manifest.web
   './fonts/exo-2-latin-800-italic.woff2', './fonts/exo-2-latin-900-italic.woff2'];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(VERSION).then(c => c.addAll(FILES.map(f => new Request(f, {cache: 'reload'})))).then(() => self.skipWaiting()));
 });
 self.addEventListener('activate', e => {
   e.waitUntil(caches.keys().then(keys => Promise.all(keys.filter(k => k !== VERSION).map(k => caches.delete(k))))
