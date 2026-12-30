@@ -256,3 +256,16 @@ main{padding-bottom:90px}
 .toast.show{transform:translate3d(-50%,0,0)}
 
 .lbl-btn{margin-left:auto;padding:4px 10px!important;font-size:12px!important;text-transform:none;letter-spacing:0}
+/* Adress-Vorschläge + Strecke (v1.4) */
+.addr-wrap{position:relative}
+.addr-hits{display:none;position:absolute;left:0;right:0;top:100%;z-index:20;margin-top:4px;background:var(--card2);border:1px solid var(--line2);border-radius:12px;overflow:hidden;box-shadow:0 10px 30px rgba(0,0,0,.6)}
+.addr-hits.on{display:block}
+.addr-hit{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;text-align:left;padding:11px 14px;background:none;border:0;border-bottom:1px solid var(--line);color:var(--text,#e8eef3);font:inherit;-webkit-tap-highlight-color:transparent}
+.addr-hit:last-child{border-bottom:0}
+.addr-hit:active{background:#16222e}
+.addr-hit b{font-weight:700}
+.addr-hit span{font-size:13px;color:var(--muted)}
+.addr-msg{padding:11px 14px;font-size:14px;color:var(--muted)}
+.route-box{display:flex;flex-direction:column;align-items:stretch;gap:8px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:12px}
+.route-box .meta{flex:1;margin:0}
+.route-box .btn{flex:none}
