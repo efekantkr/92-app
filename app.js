@@ -31,7 +31,10 @@ const DEFAULT_SETTINGS = {
     {id:'geruch', name:'Geruchsneutralisierung', preis:20}
   ],
   aufwand: [{name:'klein', preis:20, std:.5},{name:'mittel', preis:50, std:1},{name:'groß', preis:100, std:2}],
-  anfahrtAbKm: 110, anfahrtPreis: 40,
+  anfahrtAbKm: 110, anfahrtPreis: 40,   // alte Regel, gilt nur noch für Aufträge vor v1.4
+  // Anfahrt ab v1.4: Preis pro km (Strecke hin + zurück), gestaffelt, aufgerundet. Startadresse nur lokal auf dem Handy.
+  start: {adresse: '', lat: null, lon: null},
+  kmNah: 0.35, kmMittel: 0.60, kmWeit: 0.70, kmGrenze1: 30, kmGrenze2: 50, anfahrtRunden: 5, solingenGratis: true,
   kmKosten: 0.30, material: 6, zielStundenlohn: 25, monatsziel: 500, kmh: 60,
   notif: false, lastBackup: null, googleReview: '',
   // Feste Arbeitszeiten (seit 23.11.2026): Mo–Fr gleiche Zeit, Samstag (leer = frei), Sonntag immer frei.
@@ -159,14 +162,24 @@ function byDateDesc(a, b){ return byDateAsc(b, a); }
 function adresse(k){ return k ? [k.strasse, [k.plz, k.ort].filter(Boolean).join(' ')].filter(Boolean).join(', ') : ''; }
 
 function paketOf(a){ return S().pakete.find(p => p.id === a.paket) || S().pakete[0]; }
-function anfahrtAuto(a){ return (num(a.km) || 0) > S().anfahrtAbKm ? S().anfahrtPreis : 0; }
+// Anfahrt-Vorschlag (v1.4): km gesamt hin + zurück × Satz je nach Entfernung, aufgerundet. In Solingen gratis (einstellbar).
+function kmSatz(km){ const s = S(); return km <= (num(s.kmGrenze1) ?? 30) ? num(s.kmNah) ?? .35 : km <= (num(s.kmGrenze2) ?? 50) ? num(s.kmMittel) ?? .6 : num(s.kmWeit) ?? .7; }
+const zielOrt = a => a.zielOrt ?? kundeById(a.kundeId)?.ort ?? '';
+const inSolingen = a => S().solingenGratis !== false && /solingen/i.test(zielOrt(a) || '');
+function anfahrtVorschlag(a){
+  const km = num(a.km) || 0; if (!km || inSolingen(a)) return 0;
+  const r = Math.max(1, num(S().anfahrtRunden) || 1);
+  const roh = km * kmSatz(km);   // aufrunden auf volle r €, unter 50 Cent drüber wird abgerundet (10,01 € -> 10 €)
+  return Math.max(r, Math.ceil((roh - .5) / r) * r);
+}
+function anfahrtAuto(a){ return a.anfV === 2 ? anfahrtVorschlag(a) : (num(a.km) || 0) > S().anfahrtAbKm ? S().anfahrtPreis : 0; }
 function anfahrt(a){ return num(a.anfahrt) ?? anfahrtAuto(a); }
 function preisLines(a){
   const s = S(), p = paketOf(a), lines = [];
   lines.push([`${p.name} · ${(KLASSEN.find(k => k[0] === a.klasse) || KLASSEN[1])[1]}`, num(p.preise[a.klasse]) || 0]);
   for (const id of a.extras || []) { const e = s.extras.find(x => x.id === id); if (e) lines.push([e.name, num(e.preis) || 0]); }
   if (num(a.aufwand)) { const st = s.aufwand.find(x => x.preis === num(a.aufwand)); lines.push([`Aufwandspauschale${st ? ' ' + st.name : ''}`, num(a.aufwand)]); }
-  const an = anfahrt(a); if (an) lines.push([`Anfahrt${num(a.km) ? ' (' + num(a.km) + ' km)' : ''}`, an]);
+  const an = anfahrt(a); if (an) lines.push([`Anfahrt${num(a.km) ? ' (' + kmTxt(num(a.km)) + (a.anfV === 2 && num(a.anfahrt) == null ? ' × ' + eur(kmSatz(num(a.km))) : '') + ')' : ''}`, an]);
   if (num(a.rabatt)) lines.push(['Rabatt', -num(a.rabatt)]);
   return lines;
 }
@@ -185,6 +198,7 @@ const dauer = a => num(a.dauer) ?? dauerAuto(a);
 // Stunden (dezimal, so wird intern gerechnet und gespeichert) <-> Stunden + Minuten für Eingabe und Anzeige
 const hm = d => { let h = Math.floor(d + 1e-9), m = Math.round((d - h) * 60); if (m === 60) { h++; m = 0; } return [h, m]; };
 const hmTxt = d => { const [h, m] = hm(d || 0); return h && m ? `${h} Std. ${m} Min.` : h ? `${h} Std.` : `${m} Min.`; };
+const kmTxt = km => (Math.round(km * 10) / 10).toLocaleString('de-DE') + ' km';
 const fahrzeit = a => num(a.fahrtMin) != null ? num(a.fahrtMin) / 60 : (num(a.km) || 0) / (S().kmh || 60);
 
 /* -------- 92-Score: Bewertung eines Auftrags von 0 bis 10 -------- */
@@ -209,8 +223,15 @@ function scoreAuto(a){
   if (a.kundeId && (kCount().get(a.kundeId) || 0) - (auftragById(a.id) && a.status !== 'abgesagt' ? 1 : 0) > 0) { sc += .5; why.push(['Stammkunde', '+']); }
   const fz = a.fahrzeug || '';
   if (PREMIUM.test(fz)) { sc += .5; why.push(['Starkes Auto für Content (Vorher/Nachher)', '+']); }
-  if (km > s.anfahrtAbKm && !anfahrt(a)) { sc -= 1; why.push(['Lange Strecke ohne Anfahrtspauschale', '–']); }
-  if (km > 2 * s.anfahrtAbKm) { sc -= .5; why.push(['Sehr weite Anfahrt', '–']); }
+  if (a.anfV === 2) {
+    if (km) { const an = anfahrt(a), fm = Math.round(fahrzeit(a) * 60);
+      why.push([`Strecke ${kmTxt(km)} hin + zurück · ${fm} Min. Fahrt · Anfahrt ${an ? eur(an) : (inSolingen(a) ? 'gratis (Solingen)' : '0 €')}`, an >= km * s.kmKosten || inSolingen(a) ? '+' : '–']); }
+    if (km > (num(s.kmGrenze1) ?? 30) && !anfahrt(a)) { sc -= 1; why.push(['Weite Strecke ohne Anfahrtskosten', '–']); }
+    if (km > 120) { sc -= .5; why.push(['Sehr weite Anfahrt', '–']); }
+  } else {
+    if (km > s.anfahrtAbKm && !anfahrt(a)) { sc -= 1; why.push(['Lange Strecke ohne Anfahrtspauschale', '–']); }
+    if (km > 2 * s.anfahrtAbKm) { sc -= .5; why.push(['Sehr weite Anfahrt', '–']); }
+  }
   if (num(a.rabatt)) { sc -= .25; why.push(['Rabatt gegeben', '–']); }
   return {score: clamp(round05(sc), 0, 10), why, lohn, brutto};
 }
@@ -741,7 +762,8 @@ function kundeFields(k = {}){
     <label class="f"><span>Nachname</span><input name="nachname" value="${esc(k.nachname)}" autocomplete="off" autocapitalize="words"></label></div>
     <div class="grid2"><label class="f"><span>Telefon / WhatsApp</span><input name="tel" type="tel" value="${esc(k.tel)}" placeholder="0176 …" autocomplete="off"></label>
     <label class="f"><span>E-Mail</span><input name="email" type="email" value="${esc(k.email)}" autocomplete="off" autocapitalize="off"></label></div>
-    <label class="f"><span>Straße, Hausnummer</span><input name="strasse" value="${esc(k.strasse)}" autocomplete="off"></label>
+    <label class="f addr-wrap"><span>Straße, Hausnummer · tippen für Vorschläge</span><input name="strasse" value="${esc(k.strasse)}" autocomplete="off" data-addr="1" placeholder="z. B. Am Brückentor 6"><div class="addr-hits"></div></label>
+    <input type="hidden" name="lat" value="${esc(k.lat ?? '')}"><input type="hidden" name="lon" value="${esc(k.lon ?? '')}">
     <div class="grid2" style="grid-template-columns:110px 1fr"><label class="f"><span>PLZ</span><input name="plz" inputmode="numeric" value="${esc(k.plz)}" autocomplete="off"></label>
     <label class="f"><span>Ort</span><input name="ort" value="${esc(k.ort)}" placeholder="Solingen" autocomplete="off"></label></div>
     <div class="grid2"><label class="f"><span>Angefragt über</span><select name="kanal"><option value="">–</option>${KANAELE.map(c => `<option value="${c[0]}" ${k.kanal === c[0] ? 'selected' : ''}>${c[2]} ${c[1]}</option>`).join('')}</select></label>
@@ -753,7 +775,92 @@ function editKunde(id){
     <label class="f"><span>Notiz zum Kunden</span><textarea name="notiz">${esc(k.notiz)}</textarea></label>
     <div class="btns"><button class="btn pri" type="submit">Speichern</button></div>
     <div class="btns"><button class="btn sm danger" type="button" data-act="delKunde" data-id="${k.id}">Kunde mit allen Aufträgen löschen</button></div></form>`);
+  addrSuggest($('#kf'));
   $('#kf').onsubmit = e => { e.preventDefault(); Object.assign(k, Object.fromEntries(new FormData(e.target))); save(); toast('Gespeichert'); openKunde(k.id, 'info'); if (tab === 'kunden') render(); };
+}
+
+/* =========================================================================
+   ADRESS-VORSCHLÄGE (Photon/komoot, kostenlos) + STRECKE (OSRM, kostenlos)
+   ========================================================================= */
+async function addrSearch(q, signal){
+  const s = S(), lat = s.start?.lat ?? s.lat, lon = s.start?.lon ?? s.lon;
+  const u = `https://photon.komoot.io/api/?q=${encodeURIComponent(q)}&lang=de&limit=8&lat=${lat}&lon=${lon}&bbox=5.5,47,15.5,55.2`;
+  const r = await fetch(u, {signal}); if (!r.ok) throw new Error('photon ' + r.status);
+  const j = await r.json(), seen = new Set(), out = [];
+  for (const f of j.features || []) {
+    const p = f.properties || {}, [lo, la] = f.geometry?.coordinates || [];
+    if (la == null) continue;
+    const str = p.street ? [p.street, p.housenumber].filter(Boolean).join(' ') : (p.type === 'street' || p.osm_key === 'highway' ? p.name : [p.name, p.housenumber].filter(Boolean).join(' '));
+    const ort = p.city || p.town || p.village || p.locality || p.district || (p.type === 'city' ? p.name : '') || '';
+    const plz = p.postcode || '';
+    if (!str && !ort) continue;
+    const label = [str, [plz, ort].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+    if (seen.has(label)) continue; seen.add(label);
+    out.push({label, strasse: str || '', plz, ort, lat: la, lon: lo, sub: p.name && p.street && p.name !== p.street ? p.name : (p.district && p.district !== ort ? p.district : '')});
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+// Vorschlagsliste unter dem Straßenfeld eines Formulars. onPick bekommt {label, strasse, plz, ort, lat, lon}.
+function addrSuggest(form, onPick, opts = {}){
+  if (!form) return;
+  const inp = form.querySelector('[data-addr]'), box = inp?.parentElement.querySelector('.addr-hits'); if (!inp || !box) return;
+  const el = n => form.elements[n];
+  let timer = null, ctrl = null, hits = [];
+  const hide = () => { box.innerHTML = ''; box.classList.remove('on'); };
+  const clearCoords = () => { if (el('lat')) el('lat').value = ''; if (el('lon')) el('lon').value = ''; };
+  for (const n of ['plz', 'ort']) el(n)?.addEventListener('input', clearCoords);
+  inp.addEventListener('input', () => {
+    clearCoords(); clearTimeout(timer);
+    const v = inp.value.trim(); if (v.length < 3) return hide();
+    timer = setTimeout(async () => {
+      const q = opts.nurLabel ? v : [v, el('plz')?.value, el('ort')?.value].map(x => (x || '').trim()).filter(Boolean).join(' ');
+      ctrl?.abort(); ctrl = new AbortController();
+      try { hits = await addrSearch(q, ctrl.signal); } catch (err) { if (err.name === 'AbortError') return; box.innerHTML = '<div class="addr-msg">Keine Verbindung für Vorschläge</div>'; box.classList.add('on'); return; }
+      if (document.activeElement !== inp) return;
+      box.innerHTML = hits.length ? hits.map((h, i) => `<button type="button" class="addr-hit" data-i="${i}"><b>${esc(h.strasse || h.ort)}</b><span>${esc([[h.plz, h.ort].filter(Boolean).join(' '), h.sub].filter(Boolean).join(' · '))}</span></button>`).join('') : '<div class="addr-msg">Nichts gefunden, Ort dazuschreiben</div>';
+      box.classList.add('on');
+    }, 300);
+  });
+  inp.addEventListener('blur', () => setTimeout(hide, 150));
+  box.addEventListener('pointerdown', e => e.preventDefault());   // Tastatur bleibt, Tipp geht nicht verloren
+  box.addEventListener('click', e => {
+    const b = e.target.closest('.addr-hit'); if (!b) return;
+    e.preventDefault(); const h = hits[+b.dataset.i]; if (!h) return;
+    if (!opts.nurLabel) { inp.value = h.strasse; if (el('plz')) el('plz').value = h.plz; if (el('ort')) el('ort').value = h.ort; if (el('lat')) el('lat').value = h.lat; if (el('lon')) el('lon').value = h.lon; }
+    hide(); inp.blur(); haptic();
+    form.dispatchEvent(new Event('input', {bubbles: false}));
+    onPick && onPick(h);
+  });
+}
+const luftlinie = (a, b, c, d) => { const R = 6371, r = x => x * Math.PI / 180, dl = r(c - a), dn = r(d - b);
+  const h = Math.sin(dl / 2) ** 2 + Math.cos(r(a)) * Math.cos(r(c)) * Math.sin(dn / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(h)); };
+// Einfache Strecke Start -> Ziel mit dem Auto. Fällt ohne Netz auf Luftlinie × 1,3 zurück.
+async function route(lat, lon){
+  const st = S().start;
+  if (st?.lat == null) return null;
+  try {
+    const r = await fetch(`https://router.project-osrm.org/route/v1/driving/${st.lon},${st.lat};${lon},${lat}?overview=false`);
+    const j = await r.json(); const x = j.routes?.[0];
+    if (j.code === 'Ok' && x) return {km: x.distance / 1000, min: x.duration / 60, genau: true};
+  } catch (e) {}
+  const km = luftlinie(st.lat, st.lon, lat, lon) * 1.3;
+  return {km, min: km / (S().kmh || 60) * 60, genau: false};
+}
+async function draftRoute(lat, lon){
+  const hint = $('#routeHint'); if (!hint || !draft) return;
+  if (S().start?.lat == null) { hint.innerHTML = '<span class="amber">Startadresse fehlt.</span> Einmal in den Einstellungen (Zahnrad) unter „Anfahrt“ eintragen, dann hier „Entfernung berechnen“.'; return; }
+  hint.textContent = 'Berechne Strecke …';
+  const id = draft.id, r = await route(lat, lon);
+  if (!draft || draft.id !== id || !r) return;
+  const f = $('#af'); if (!f) return;
+  f.elements.km.value = Math.round(r.km * 2 * 10) / 10;
+  f.elements.fahrtMin.value = Math.round(r.min * 2);
+  readDraftForm(); draft.anfV = 2;
+  const an = anfahrtVorschlag(draft);
+  draft.routeInfo = `📍 ${kmTxt(r.km)} einfach · ca. ${Math.round(r.min)} Min.${r.genau ? '' : ' (geschätzt, keine Verbindung)'} → Vorschlag Anfahrt ${an ? eur(an) + ' (' + kmTxt(r.km * 2) + ' × ' + eur(kmSatz(r.km * 2)) + ')' : inSolingen(draft) ? 'gratis (Solingen)' : '0 €'}`;
+  hint.textContent = draft.routeInfo;
+  updateDraftUi();
 }
 
 /* =========================================================================
@@ -761,7 +868,7 @@ function editKunde(id){
    ========================================================================= */
 let draft = null, draftNew = false, draftFiles = [];
 function newDraft(extra = {}){
-  return Object.assign({id: uid(), kundeId: null, klasse: 'limo', paket: 'signature', extras: [], aufwand: 0, km: '', anfahrt: '', rabatt: '', preis: '', dauer: '', datum: '', zeit: '', status: 'anfrage', fahrzeug: '', stellplatz: '', videoId: '', scoreManuell: '', notiz: '', created: new Date().toISOString()}, extra);
+  return Object.assign({id: uid(), kundeId: null, klasse: 'limo', paket: 'signature', extras: [], aufwand: 0, km: '', anfahrt: '', rabatt: '', preis: '', dauer: '', datum: '', zeit: '', status: 'anfrage', fahrzeug: '', stellplatz: '', videoId: '', scoreManuell: '', notiz: '', anfV: 2, created: new Date().toISOString()}, extra);
 }
 function openAuftrag(a, opts = {}){
   draftNew = !a;
@@ -792,6 +899,8 @@ function openAuftrag(a, opts = {}){
   ${dauerPickerHtml()}
   <label class="f"><span>Status</span><select name="status">${STATUS.map(x => `<option value="${x[0]}" ${draft.status === x[0] ? 'selected' : ''}>${x[1]}</option>`).join('')}</select></label>
   <div class="label">Strecke & Preis</div>
+  <div class="route-box"><div id="routeHint" class="meta">${draft.routeInfo ? esc(draft.routeInfo) : 'Adresse oben aus den Vorschlägen wählen, dann rechnet die App Strecke, Fahrzeit und Anfahrt aus.'}</div>
+  <button type="button" class="btn sm" data-act="dStrecke">📍 Entfernung berechnen</button></div>
   <div class="grid2"><label class="f"><span>Strecke gesamt hin + zurück (km)</span><input name="km" type="number" inputmode="decimal" value="${esc(draft.km)}" placeholder="z. B. 40"></label>
   <label class="f"><span>Anfahrtskosten (€)</span><input name="anfahrt" type="number" inputmode="decimal" value="${esc(draft.anfahrt)}" id="anfIn"></label></div>
   <div class="grid2"><label class="f"><span>Rabatt (€)</span><input name="rabatt" type="number" inputmode="decimal" value="${esc(draft.rabatt)}" placeholder="0"></label>
@@ -828,6 +937,7 @@ function openAuftrag(a, opts = {}){
   f.addEventListener('input', onDraftInput);
   f.addEventListener('change', onDraftInput);
   f.onsubmit = e => { e.preventDefault(); saveDraft(); };
+  addrSuggest(f, p => draftRoute(p.lat, p.lon));
   const ks = $('#kSearch');
   if (ks) ks.addEventListener('input', () => {
     const q = ks.value.toLowerCase().trim();
@@ -852,6 +962,7 @@ function readDraftForm(){
   const dH = num(fd.get('dauerH')), dM = num(fd.get('dauerM'));   // 2 Std. 40 Min. -> 2,666… Std. (intern wie bisher)
   draft.dauer = dH == null && dM == null ? '' : String(Math.max(0, (dH || 0) + (dM || 0) / 60));
   draft.extras = $$('[data-ex]', f).filter(x => x.checked).map(x => x.dataset.ex);
+  draft.zielOrt = (fd.get('ort') || '').trim();
 }
 function onDraftInput(e){
   if (e.target.id === 'kSearch') return;
@@ -891,7 +1002,7 @@ async function renderDraftThumbs(){
 }
 function collectKunde(){
   const fd = new FormData($('#af')); const k = {};
-  for (const key of ['vorname','nachname','tel','email','strasse','plz','ort','kanal','handle']) k[key] = (fd.get(key) || '').trim();
+  for (const key of ['vorname','nachname','tel','email','strasse','plz','ort','kanal','handle','lat','lon']) k[key] = (fd.get(key) || '').trim();
   return k;
 }
 function saveDraft(){
@@ -1109,7 +1220,7 @@ function socialInsights(){
 }
 function claudePrompt(kind){
   const s = S();
-  const ctx = `Kontext: Ich (${s.name || 'Inhaber'}) betreibe "92 Aufbereitung", mobile Innenraumaufbereitung in Solingen und Umgebung, als Kleingewerbe nebenberuflich neben dem dualen Studium (seit September 2026). Pakete: ${s.pakete.map(p => `${p.name} ${p.preise.klein}/${p.preise.limo}/${p.preise.suv} €`).join(', ')}. Extras: ${s.extras.map(e => e.name + ' +' + e.preis + ' €').join(', ')}. Anfahrt ${s.anfahrtPreis} € ab über ${s.anfahrtAbKm} km Gesamtstrecke. Ziel-Stundenlohn ${s.zielStundenlohn} €, Monatsziel ${s.monatsziel} €.`;
+  const ctx = `Kontext: Ich (${s.name || 'Inhaber'}) betreibe "92 Aufbereitung", mobile Innenraumaufbereitung in Solingen und Umgebung, als Kleingewerbe nebenberuflich neben dem dualen Studium (seit September 2026). Pakete: ${s.pakete.map(p => `${p.name} ${p.preise.klein}/${p.preise.limo}/${p.preise.suv} €`).join(', ')}. Extras: ${s.extras.map(e => e.name + ' +' + e.preis + ' €').join(', ')}. Anfahrt (außer in Solingen): ${s.kmNah} €/km bis ${s.kmGrenze1} km, ${s.kmMittel} €/km bis ${s.kmGrenze2} km, darüber ${s.kmWeit} €/km (Strecke hin + zurück, aufgerundet auf ${s.anfahrtRunden} €). Ziel-Stundenlohn ${s.zielStundenlohn} €, Monatsziel ${s.monatsziel} €.`;
   if (kind === 'monat') {
     const m = monatsDaten(uMonat);
     const rows = m.list.map(a => `${a.datum}; ${paketOf(a).name}; ${(KLASSEN.find(k => k[0] === a.klasse) || [])[1]}; ${a.fahrzeug || ''}; Extras: ${(a.extras || []).join('+') || '-'}; ${num(a.km) || 0} km; ${hmTxt(dauer(a))}; ${preis(a)} €${trinkgeld(a) ? ' + ' + trinkgeld(a) + ' € Trinkgeld' : ''}; Score ${score(a)}; Kanal ${kundeById(a.kundeId)?.kanal || '-'}`).join('\n');
@@ -1174,7 +1285,7 @@ function kiKontext(){
     ...s.pakete.map(p => `${p.name}: Kleinwagen ${p.preise.klein} €, Limousine/Kombi ${p.preise.limo} €, SUV ${p.preise.suv} € (${p.info})`),
     `Extras: ${s.extras.map(e => e.name + ' +' + e.preis + ' €').join(', ')}`,
     `Aufwandspauschale: ${s.aufwand.map(a => a.name + ' +' + a.preis + ' €').join(', ')}`,
-    `Anfahrt: ${s.anfahrtPreis} € ab über ${s.anfahrtAbKm} km Gesamtstrecke`,
+    `Anfahrt (außer in Solingen): ${s.kmNah} €/km bis ${s.kmGrenze1} km, ${s.kmMittel} €/km bis ${s.kmGrenze2} km, darüber ${s.kmWeit} €/km, Strecke hin + zurück, aufgerundet auf ${s.anfahrtRunden} €`,
     `Ziele: Monatsziel ${s.monatsziel} € Umsatz, Ziel-Stundenlohn ${s.zielStundenlohn} €`);
   lines.push('', '=== Umsatz der letzten Monate (erledigte Aufträge) ===');
   for (let i = 5; i >= 0; i--) { const d = new Date(); d.setDate(1); d.setMonth(d.getMonth() - i); const m = monatsDaten(`${d.getFullYear()}-${pad(d.getMonth() + 1)}`);
@@ -1286,9 +1397,19 @@ function openSettings(){
     ${s.pakete.map((p, i) => `<tr><td>${esc(p.name)}</td>${KLASSEN.map(k => `<td><input type="number" inputmode="decimal" data-price="p.${i}.${k[0]}" value="${esc(p.preise[k[0]])}"></td>`).join('')}</tr>`).join('')}</table>
   ${s.extras.map((e, i) => `<div class="row"><span>${esc(e.name)}</span><input class="inline-num" type="number" inputmode="decimal" data-price="e.${i}" value="${esc(e.preis)}"></div>`).join('')}
   ${s.aufwand.map((e, i) => `<div class="row"><span>Aufwand ${esc(e.name)}</span><input class="inline-num" type="number" inputmode="decimal" data-price="a.${i}" value="${esc(e.preis)}"></div>`).join('')}
-  <div class="row"><span>Anfahrt ab über … km gesamt</span><input class="inline-num" type="number" data-set="anfahrtAbKm" value="${esc(s.anfahrtAbKm)}"></div>
-  <div class="row"><span>Anfahrtspauschale €</span><input class="inline-num" type="number" data-set="anfahrtPreis" value="${esc(s.anfahrtPreis)}"></div>
   <div class="btns"><button class="btn sm" data-act="preiseReset">Website-Preise wiederherstellen</button></div></div>
+  <div class="label">Anfahrt</div>
+  <div class="card">
+  <form id="startForm" onsubmit="return false"><label class="f addr-wrap" style="margin-bottom:4px"><span>Startadresse (von hier fährst du los)</span><input name="strasse" value="${esc(s.start?.adresse || '')}" autocomplete="off" data-addr="1" placeholder="Straße Hausnummer, Ort"><div class="addr-hits"></div></label></form>
+  <div class="meta" id="startInfo" style="margin-bottom:8px">${s.start?.lat != null ? '✓ gespeichert, nur auf diesem Handy' : '<span class="amber">Noch keine Startadresse: tippen und aus den Vorschlägen wählen</span>'}</div>
+  <div class="row"><span>€ pro km bis ${esc(s.kmGrenze1)} km</span><input class="inline-num" type="number" step="0.05" data-set="kmNah" value="${esc(s.kmNah)}"></div>
+  <div class="row"><span>€ pro km bis ${esc(s.kmGrenze2)} km</span><input class="inline-num" type="number" step="0.05" data-set="kmMittel" value="${esc(s.kmMittel)}"></div>
+  <div class="row"><span>€ pro km darüber</span><input class="inline-num" type="number" step="0.05" data-set="kmWeit" value="${esc(s.kmWeit)}"></div>
+  <div class="row"><span>Grenze nah (km gesamt)</span><input class="inline-num" type="number" data-set="kmGrenze1" value="${esc(s.kmGrenze1)}"></div>
+  <div class="row"><span>Grenze mittel (km gesamt)</span><input class="inline-num" type="number" data-set="kmGrenze2" value="${esc(s.kmGrenze2)}"></div>
+  <div class="row"><span>Aufrunden auf volle €</span><input class="inline-num" type="number" data-set="anfahrtRunden" value="${esc(s.anfahrtRunden)}"></div>
+  <div class="check"><input type="checkbox" id="solGratis" data-set="solingenGratis" ${s.solingenGratis !== false ? 'checked' : ''}><label for="solGratis">In Solingen keine Anfahrtskosten</label></div>
+  <div class="muted small" style="margin-top:6px">km = Strecke hin + zurück. Beispiel: 46 km × ${eur(kmSatz(46))} = ${eur(anfahrtVorschlag({km: 46}))}. Für die Vorschläge geht die eingetippte Adresse (ohne Namen) an Photon (komoot), für die Strecke gehen nur die Koordinaten an OSRM. Beides kostenlos, ohne Konto.</div></div>
   <div class="label">Für Score und Bewertung</div>
   <div class="card">
   <div class="row"><span>Ziel-Stundenlohn €</span><input class="inline-num" type="number" data-set="zielStundenlohn" value="${esc(s.zielStundenlohn)}"></div>
@@ -1308,6 +1429,7 @@ function openSettings(){
   <div class="card small muted">92 App · Version ${VERSION} · ${db.kunden.length} Kunden · ${db.auftraege.length} Aufträge · ${db.files.length} Rechnungen<br>Pakete & Preise: 92aufbereitung.de</div>
   <div class="btns"><button class="btn sm danger" data-act="wipe">Alle Daten löschen</button></div>`);
   storageInfo();
+  addrSuggest($('#startForm'), p => { S().start = {adresse: p.label, lat: p.lat, lon: p.lon}; save(); $('#startForm').elements.strasse.value = p.label; $('#startInfo').innerHTML = '✓ gespeichert, nur auf diesem Handy'; toast('Startadresse gespeichert'); }, {nurLabel: true});
 }
 async function storageInfo(){
   const el = $('#storeInfo'); if (!el) return;
@@ -1424,13 +1546,23 @@ const ACTIONS = {
   dPaket: el => { readDraftForm(); draft.paket = el.dataset.v; $$('#pkList .pk').forEach(b => b.classList.toggle('on', b === el)); updateDraftUi(); },
   dAufwand: el => { readDraftForm(); draft.aufwand = Number(el.dataset.v); $$('#aufChips .chip').forEach(b => b.classList.toggle('on', b === el)); updateDraftUi(); },
   kundeWaehlen: el => { const k = kundeById(el.dataset.id); draft.kundeId = k.id; const f = $('#af');
-    for (const key of ['vorname', 'nachname', 'tel', 'email', 'strasse', 'plz', 'ort', 'kanal', 'handle']) f.elements[key].value = k[key] || '';
+    for (const key of ['vorname', 'nachname', 'tel', 'email', 'strasse', 'plz', 'ort', 'kanal', 'handle', 'lat', 'lon']) f.elements[key].value = k[key] ?? '';
+    if (num(k.lat) != null && num(k.lon) != null && !num(f.elements.km.value)) setTimeout(() => draftRoute(num(k.lat), num(k.lon)), 0);
     if (k.fahrzeug && !f.elements.fahrzeug.value) f.elements.fahrzeug.value = k.fahrzeug;
     if (k.stellplatz && !f.elements.stellplatz.value) f.elements.stellplatz.value = k.stellplatz;
     if (k.klasse) { draft.klasse = k.klasse; $$('#klasseSeg button').forEach(b => b.classList.toggle('on', b.dataset.v === k.klasse)); $('#pkList').innerHTML = pkListHtml(); }
     $('#kHits').innerHTML = ''; $('#kSearch').value = '';
     $('#kChosen').innerHTML = `Bestehender Kunde: <b class="cyan">${esc(kName(k))}</b> · <a href="#" data-act="kundeLoesen">als neuen Kunden anlegen</a>`;
     readDraftForm(); updateDraftUi(); },
+  dStrecke: async () => { readDraftForm(); const f = $('#af'), e = f.elements;
+    let lat = num(e.lat.value), lon = num(e.lon.value);
+    if (lat == null || lon == null) { const q = [e.strasse.value, e.plz.value, e.ort.value].map(x => x.trim()).filter(Boolean).join(' ');
+      if (!q) return toast('Erst Adresse eintragen');
+      $('#routeHint').textContent = 'Suche Adresse …';
+      const hit = (await addrSearch(q).catch(() => []))[0];
+      if (!hit) { $('#routeHint').textContent = 'Adresse nicht gefunden. Bitte aus den Vorschlägen wählen.'; return; }
+      lat = hit.lat; lon = hit.lon; e.lat.value = lat; e.lon.value = lon; if (!e.plz.value && hit.plz) e.plz.value = hit.plz; if (!e.ort.value && hit.ort) e.ort.value = hit.ort; }
+    draftRoute(lat, lon); },
   kundeLoesen: () => { draft.kundeId = null; $('#kChosen').textContent = 'Neuer Kunde · oder oben suchen'; },
   dSend: el => { readDraftForm(); const k = Object.assign({}, kundeById(draft.kundeId) || {}, collectKunde());
     const t = {angebot: msgAngebot, best: msgBestaetigung, erin: msgErinnerung, danke: msgDanke}[el.dataset.k](draft, k);
@@ -1486,7 +1618,7 @@ document.addEventListener('input', e => {
 document.addEventListener('change', e => {
   const el = e.target;
   if (el.dataset.inp === 'kSort') { kSort = el.value; render(); }
-  if (el.dataset.set) { const v = el.type === 'number' ? num(el.value) ?? 0 : el.value; S()[el.dataset.set] = v; save(); if (el.dataset.set !== 'profil') toast('Gespeichert'); if (el.dataset.set === 'apiKey' && $('#kiFrage')) openAssistent(); }
+  if (el.dataset.set) { const v = el.type === 'checkbox' ? el.checked : el.type === 'number' ? num(el.value) ?? 0 : el.value; S()[el.dataset.set] = v; save(); if (el.dataset.set !== 'profil') toast('Gespeichert'); if (el.dataset.set === 'apiKey' && $('#kiFrage')) openAssistent(); }
   if (el.dataset.sch) { const v = el.value.replace(/\s/g, '').replace(/–/g, '-'); if (!/^\d{1,2}:\d{2}-\d{1,2}:\d{2}$/.test(v) && v !== '') return toast('Format: 08:00-16:30'); S().schicht[el.dataset.sch] = v; save(); toast('Gespeichert'); }
   if (el.dataset.price) { const p = el.dataset.price.split('.'), n = num(el.value) || 0, s = S();
     if (p[0] === 'p') s.pakete[+p[1]].preise[p[2]] = n; else if (p[0] === 'e') s.extras[+p[1]].preis = n; else if (p[0] === 'a') s.aufwand[+p[1]].preis = n;
